@@ -688,15 +688,46 @@ void dsv4_compressor_backward(torch::Tensor score, torch::Tensor ape, torch::Ten
 std::vector<torch::Tensor> moe_swiglu_quant(torch::Tensor z, torch::Tensor p_s,
                                             c10::optional<torch::Tensor> z_add,
                                             c10::optional<torch::Tensor> token);
-// DSv4 MoE route plan (csrc/cuda/moe/moe_route_plan.cu)
+// MoE route plan, top-K pairs (csrc/cuda/moe/moe_route_plan.cu)
 std::vector<torch::Tensor> moe_route_plan(torch::Tensor ids, int64_t num_experts);
 // DSv4 MoE combine / backward fan-in (csrc/cuda/moe/moe_slot_sum.cu)
 void moe_slot_sum(torch::Tensor rows, torch::Tensor inv, std::optional<torch::Tensor> shared,
                   std::optional<torch::Tensor> residual, torch::Tensor out);
+// Vidu S3 group-wise W8A8 linear (csrc/cuda/quant/int8_w8a8_linear.cu)
+std::vector<torch::Tensor> int8_w8a8_quantize(torch::Tensor x, int64_t group_size);
+void int8_w8a8_matmul(torch::Tensor q, torch::Tensor scales, torch::Tensor weight,
+                      torch::Tensor weight_scale, torch::Tensor out, int64_t tile_rows);
+// Vidu S3 weighted combine in slot order (csrc/cuda/moe/moe_fma_combine.cu)
+void moe_fma_combine(torch::Tensor values, torch::Tensor inv, torch::Tensor weights,
+                     torch::Tensor out);
+void moe_fma_combine_backward(torch::Tensor dout, torch::Tensor values, torch::Tensor inv,
+                              torch::Tensor weights, torch::Tensor d_values,
+                              torch::Tensor d_weights);
+// Vidu S3 router selection (csrc/cuda/router/vidu_router.cu)
+void vidu_router_topk(torch::Tensor logits, torch::Tensor bias, int64_t top_k,
+                      torch::Tensor weights, torch::Tensor ids,
+                      std::optional<torch::Tensor> margin);
+void vidu_router_replay(torch::Tensor logits, torch::Tensor ids, torch::Tensor weights);
+void vidu_router_backward(torch::Tensor logits, torch::Tensor ids, torch::Tensor d_weights,
+                          torch::Tensor d_logits);
 // DSv4 indexer stable per-row top-k (csrc/cuda/topk/stable_topk.cu)
 void stable_topk_per_row_out(torch::Tensor logits, torch::Tensor row_starts,
                              torch::Tensor row_ends, torch::Tensor indices, int64_t top_k,
                              int64_t threads);
+// Vidu S3 W4A8 dense / grouped GEMM (csrc/cuda/moe/vidu_w4a8_gemm.cu)
+int64_t vidu_w4a8_tile_rows();
+void vidu_w4a8_quantize(torch::Tensor x, std::optional<torch::Tensor> row_index,
+                        std::optional<torch::Tensor> expert_ids, torch::Tensor inv_smooth,
+                        torch::Tensor q, torch::Tensor row_scale);
+void vidu_w4a8_lora_down(torch::Tensor x, std::optional<torch::Tensor> row_index,
+                         std::optional<torch::Tensor> expert_ids, torch::Tensor a,
+                         torch::Tensor z);
+void vidu_w4a8_gemm(torch::Tensor q, torch::Tensor row_scale, torch::Tensor weight,
+                    torch::Tensor group_scale, torch::Tensor channel_scale, torch::Tensor y,
+                    std::optional<torch::Tensor> block_expert,
+                    std::optional<torch::Tensor> block_start,
+                    std::optional<torch::Tensor> expert_offsets, std::optional<torch::Tensor> z,
+                    std::optional<torch::Tensor> lora_b, double lora_scale);
 // DSv4 shared-expert clamped SwiGLU (csrc/cuda/activation/silu_and_mul_clamp.cu)
 std::vector<torch::Tensor> silu_and_mul_clamp_quant_forward(torch::Tensor z, double limit,
                                                             bool scale_ue8m0, bool write_h);
@@ -807,16 +838,54 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
           py::arg("z"), py::arg("p_s"), py::arg("z_add") = py::none(),
           py::arg("token") = py::none());
     m.def("moe_route_plan", &moe_route_plan,
-          "DSv4 MoE route plan: stable counting sort of (token, slot) pairs by expert"
-          " -> (perm, token, inv, expert_offsets)");
+          "MoE route plan: stable counting sort of (token, slot) pairs by expert"
+          " -> (perm, token, inv, expert_offsets); any top-K up to 32");
     m.def("moe_slot_sum", &moe_slot_sum,
-          "DSv4 MoE combine / dX fan-in: slot-ordered FP32 sum + shared + residual",
+          "MoE combine / dX fan-in (top-6 or top-8): slot-ordered FP32 sum + shared + residual",
           py::arg("rows"), py::arg("inv"), py::arg("shared"), py::arg("residual"),
           py::arg("out"));
+    m.def("int8_w8a8_quantize", &int8_w8a8_quantize,
+          "Vidu S3 INT8 linear: per-row, per-group activation quantization -> (int8 rows, scales)",
+          py::arg("x"), py::arg("group_size"));
+    m.def("int8_w8a8_matmul", &int8_w8a8_matmul,
+          "Vidu S3 INT8 linear: INT32 dot per K group, FP32 fma over groups in order",
+          py::arg("q"), py::arg("scales"), py::arg("weight"), py::arg("weight_scale"),
+          py::arg("out"), py::arg("tile_rows") = 0);
+    m.def("moe_fma_combine", &moe_fma_combine,
+          "Vidu S3 MoE combine: FP32 fma of values[inv] * weights in slot order, one cast",
+          py::arg("values"), py::arg("inv"), py::arg("weights"), py::arg("out"));
+    m.def("moe_fma_combine_backward", &moe_fma_combine_backward,
+          "Vidu S3 MoE combine backward -> d_values rows, d_weights (pinned tree)",
+          py::arg("dout"), py::arg("values"), py::arg("inv"), py::arg("weights"),
+          py::arg("d_values"), py::arg("d_weights"));
+    m.def("vidu_router_topk", &vidu_router_topk,
+          "Vidu S3 router: sigmoid, biased top-K (ties -> lower id), unbiased renorm, margin",
+          py::arg("logits"), py::arg("bias"), py::arg("top_k"), py::arg("weights"),
+          py::arg("ids"), py::arg("margin") = py::none());
+    m.def("vidu_router_replay", &vidu_router_replay,
+          "Vidu S3 router R3 replay: weights for given expert ids",
+          py::arg("logits"), py::arg("ids"), py::arg("weights"));
+    m.def("vidu_router_backward", &vidu_router_backward,
+          "Vidu S3 router backward: dL/dweights -> dL/dlogits at the selected experts",
+          py::arg("logits"), py::arg("ids"), py::arg("d_weights"), py::arg("d_logits"));
     m.def("stable_topk_per_row_out", &stable_topk_per_row_out,
           "DSv4 indexer top-k: (score, local index) descending, vLLM ds4_bi order",
           py::arg("logits"), py::arg("row_starts"), py::arg("row_ends"),
           py::arg("indices"), py::arg("top_k"), py::arg("threads") = 0);
+    m.def("vidu_w4a8_tile_rows", &vidu_w4a8_tile_rows, "Rows per W4A8 GEMM tile");
+    m.def("vidu_w4a8_quantize", &vidu_w4a8_quantize,
+          "Vidu S3 W4A8: smoothed rows -> int8 rows and one fp32 scale per row",
+          py::arg("x"), py::arg("row_index"), py::arg("expert_ids"), py::arg("inv_smooth"),
+          py::arg("q"), py::arg("row_scale"));
+    m.def("vidu_w4a8_lora_down", &vidu_w4a8_lora_down,
+          "Vidu S3 W4A8: fp32 z = x A^T in a pinned order",
+          py::arg("x"), py::arg("row_index"), py::arg("expert_ids"), py::arg("a"), py::arg("z"));
+    m.def("vidu_w4a8_gemm", &vidu_w4a8_gemm,
+          "Vidu S3 W4A8 dense / grouped GEMM: s32 over all K, fp32 epilogue, optional LoRA",
+          py::arg("q"), py::arg("row_scale"), py::arg("weight"), py::arg("group_scale"),
+          py::arg("channel_scale"), py::arg("y"), py::arg("block_expert"),
+          py::arg("block_start"), py::arg("expert_offsets"), py::arg("z"), py::arg("lora_b"),
+          py::arg("lora_scale"));
     m.def("silu_and_mul_clamp_quant_forward", &silu_and_mul_clamp_quant_forward,
           "vLLM silu_and_mul_with_clamp fused with per-token-group FP8 quantization");
     m.def("silu_and_mul_clamp_backward", &silu_and_mul_clamp_backward_cuda,
